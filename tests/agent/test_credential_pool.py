@@ -3045,3 +3045,102 @@ def test_codex_oauth_nonterminal_refresh_does_not_quarantine(tmp_path, monkeypat
     tokens = auth_payload["providers"]["openai-codex"].get("tokens", {})
     assert tokens.get("access_token") == "old-access-token"
     assert tokens.get("refresh_token") == "old-refresh-token"
+
+
+def test_profile_nvidia_pool_loads_all_numbered_keys_from_shared_root(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "coaching"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    for index in range(1, 8):
+        name = "NVIDIA_API_KEY" if index == 1 else f"NVIDIA_API_KEY_{index}"
+        monkeypatch.delenv(name, raising=False)
+    (root / ".env").write_text(
+        "\n".join(
+            f"{'NVIDIA_API_KEY' if index == 1 else f'NVIDIA_API_KEY_{index}'}="
+            f"nvapi-test-{index}"
+            for index in range(1, 8)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (profile / ".env").write_text(
+        "NVIDIA_API_KEY=nvapi-profile-primary\n",
+        encoding="utf-8",
+    )
+    (profile / "auth.json").write_text(
+        json.dumps({"version": 1, "providers": {}}),
+        encoding="utf-8",
+    )
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("nvidia")
+    labels = {entry.label for entry in pool.entries()}
+
+    assert labels == {
+        "NVIDIA_API_KEY",
+        "NVIDIA_API_KEY_2",
+        "NVIDIA_API_KEY_3",
+        "NVIDIA_API_KEY_4",
+        "NVIDIA_API_KEY_5",
+        "NVIDIA_API_KEY_6",
+        "NVIDIA_API_KEY_7",
+    }
+    assert len(pool.entries()) == 7
+
+
+def test_nvidia_daily_quota_rotates_and_waits_until_next_utc_day(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    _write_auth_store(
+        tmp_path,
+        {
+            "version": 1,
+            "credential_pool": {
+                "nvidia": [
+                    {
+                        "id": "nvidia-1",
+                        "label": "NVIDIA_API_KEY",
+                        "auth_type": "api_key",
+                        "priority": 0,
+                        "source": "manual",
+                        "access_token": "nvapi-test-1",
+                    },
+                    {
+                        "id": "nvidia-2",
+                        "label": "NVIDIA_API_KEY_2",
+                        "auth_type": "api_key",
+                        "priority": 1,
+                        "source": "manual",
+                        "access_token": "nvapi-test-2",
+                    },
+                ]
+            },
+        },
+    )
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("nvidia")
+    assert pool.select().id == "nvidia-1"
+    before = time.time()
+    next_entry = pool.mark_exhausted_and_rotate(
+        status_code=429,
+        error_context={
+            "reason": "rate_limit_exceeded",
+            "message": "Rate limit exceeded: free-models-per-day.",
+        },
+    )
+
+    assert next_entry is not None
+    assert next_entry.id == "nvidia-2"
+    persisted = json.loads(
+        (tmp_path / "hermes" / "auth.json").read_text()
+    )["credential_pool"]["nvidia"][0]
+    reset_at = persisted["last_error_reset_at"]
+    assert reset_at > before + 60 * 60
+    assert reset_at <= before + 24 * 60 * 60 + 10 * 60

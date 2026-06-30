@@ -9,11 +9,12 @@ import threading
 import time
 import uuid
 import re
+from pathlib import Path
 from dataclasses import dataclass, fields, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from hermes_constants import OPENROUTER_BASE_URL
+from hermes_constants import OPENROUTER_BASE_URL, get_hermes_home
 from hermes_cli.config import load_env
 from agent.secret_scope import get_secret as _get_secret
 from agent.credential_persistence import (
@@ -39,6 +40,32 @@ from hermes_cli.auth import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _load_shared_nvidia_env() -> Dict[str, str]:
+    """Load root NVIDIA credentials for a profile-scoped Hermes home."""
+    profile_home = Path(get_hermes_home())
+    if profile_home.parent.name != "profiles":
+        return {}
+
+    shared_env_path = profile_home.parent.parent / ".env"
+    try:
+        lines = shared_env_path.read_text(
+            encoding="utf-8-sig", errors="replace"
+        ).splitlines()
+    except OSError:
+        return {}
+
+    shared: Dict[str, str] = {}
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        key = key.strip()
+        if key.startswith("NVIDIA_"):
+            shared[key] = value.strip().strip("\"'")
+    return shared
 
 
 def _load_config_safe() -> Optional[dict]:
@@ -106,12 +133,21 @@ SUPPORTED_POOL_STRATEGIES = {
 }
 
 # Cooldown before retrying an exhausted credential.
-# Transient 401 auth failures cool down briefly so single-key setups can recover.
-# 429 (rate-limited), 402 (billing/quota), and other failures cool down after 1 hour.
-# Provider-supplied reset_at timestamps override these defaults.
+# Transient 401 auth failures cool down briefly so single-key setups can
+# recover. Generic 429s use the short per-minute window; daily quota messages
+# are normalized to the next UTC day below. Provider-supplied reset_at
+# timestamps always override these defaults.
 EXHAUSTED_TTL_401_SECONDS = 5 * 60           # 5 minutes
-EXHAUSTED_TTL_429_SECONDS = 60 * 60          # 1 hour
+EXHAUSTED_TTL_429_SECONDS = 75               # NVIDIA RPM windows reset per-minute
 EXHAUSTED_TTL_DEFAULT_SECONDS = 60 * 60      # 1 hour
+DAILY_QUOTA_RESET_GRACE_MINUTES = 5
+_DAILY_QUOTA_MARKERS = (
+    "free-models-per-day",
+    "daily quota",
+    "daily request limit",
+    "requests per day",
+    "per-day limit",
+)
 
 # Pool key prefix for custom OpenAI-compatible endpoints.
 # Custom endpoints all share provider='custom' but are keyed by their
@@ -309,6 +345,17 @@ def _extract_retry_delay_seconds(message: str) -> Optional[float]:
     return None
 
 
+def _next_utc_daily_quota_reset(now: Optional[float] = None) -> float:
+    """Return the next UTC midnight plus a small provider-reset grace window."""
+    current = datetime.fromtimestamp(
+        time.time() if now is None else now,
+        tz=timezone.utc,
+    )
+    return (current + timedelta(days=1)).replace(
+        hour=0, minute=DAILY_QUOTA_RESET_GRACE_MINUTES, second=0, microsecond=0
+    ).timestamp()
+
+
 def _normalize_error_context(error_context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not isinstance(error_context, dict):
         return {}
@@ -329,6 +376,12 @@ def _normalize_error_context(error_context: Optional[Dict[str, Any]]) -> Dict[st
         retry_delay_seconds = _extract_retry_delay_seconds(message)
         if retry_delay_seconds is not None:
             parsed_reset_at = time.time() + retry_delay_seconds
+    if parsed_reset_at is None:
+        quota_text = " ".join(
+            str(normalized.get(key) or "").lower() for key in ("reason", "message")
+        )
+        if any(marker in quota_text for marker in _DAILY_QUOTA_MARKERS):
+            parsed_reset_at = _next_utc_daily_quota_reset()
     if parsed_reset_at is not None:
         normalized["reset_at"] = parsed_reset_at
     return normalized
@@ -1946,6 +1999,7 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
 def _seed_from_env(provider: str, entries: List[PooledCredential]) -> Tuple[bool, Set[str]]:
     changed = False
     active_sources: Set[str] = set()
+    shared_nvidia_env = _load_shared_nvidia_env() if provider == "nvidia" else {}
 
     # Prefer ~/.hermes/.env over os.environ — the user's config file is the
     # authoritative source for Hermes credentials. Stale env vars from parent
@@ -1953,7 +2007,7 @@ def _seed_from_env(provider: str, entries: List[PooledCredential]) -> Tuple[bool
     # changes to the .env file.
     def _get_env_prefer_dotenv(key: str) -> str:
         env_file = load_env()
-        val = env_file.get(key) or _get_secret(key, "") or ""
+        val = env_file.get(key) or shared_nvidia_env.get(key) or _get_secret(key, "") or ""
         return val.strip()
 
     # Honour user suppression — `hermes auth remove <provider> <N>` for an
@@ -2032,7 +2086,18 @@ def _seed_from_env(provider: str, entries: List[PooledCredential]) -> Tuple[bool
             "ANTHROPIC_API_KEY",
         ]
 
-    for env_var in env_vars:
+    # Expand each declared key var to its numbered siblings (FOO, FOO_2 .. FOO_9)
+    # so multi-account API-key pools (e.g. NVIDIA_API_KEY_2..N) all load, not just
+    # the canonical var — the numbered keys were valid but never hydrated. (user 2026-06-29)
+    _expanded_env_vars = []
+    for _ev in env_vars:
+        if _ev not in _expanded_env_vars:
+            _expanded_env_vars.append(_ev)
+        for _i in range(2, 10):
+            _sibling = f"{_ev}_{_i}"
+            if _sibling not in _expanded_env_vars:
+                _expanded_env_vars.append(_sibling)
+    for env_var in _expanded_env_vars:
         # Prefer ~/.hermes/.env over os.environ
         token = _get_env_prefer_dotenv(env_var)
         if not token:
