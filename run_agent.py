@@ -5153,12 +5153,17 @@ class AIAgent:
             self._tool_guardrail_halt_decision = decision
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
-        tool = decision.tool_name or "a tool"
+        """Return a user-facing halt message for repeated tool-loop stalls.
+
+        The guardrail metadata is still persisted separately for logs/API callers,
+        but Telegram and other chat surfaces should not receive internal policy
+        identifiers such as ``idempotent_no_progress_block`` or raw tool names.
+        """
         return (
-            f"I stopped retrying {tool} because it hit the tool-call guardrail "
-            f"({decision.code}) after {decision.count} repeated non-progressing "
-            "attempts. The last tool result explains the blocker; the next step is "
-            "to change strategy instead of repeating the same call."
+            "Ich bin an einer wiederholten Abfrage hängen geblieben und habe sie "
+            "gestoppt, damit ich nicht weiter Budget verbrenne. Der nächste "
+            "sinnvolle Schritt ist: eine andere Quelle oder Abfrage nutzen – "
+            "oder die Quelle knapp als nicht erreichbar markieren."
         )
 
     def _append_guardrail_observation(
